@@ -51,6 +51,7 @@ export type FontChoice = 'iansui' | 'zen-maru';
 export interface AppSettings {
   showCalculator: boolean;
   fontFamily?: FontChoice;
+  monthlyBudget?: number | null;
 }
 
 /**
@@ -68,7 +69,7 @@ export interface ConfirmationModalState {
  * Context data passed to the Category Details drilldown view.
  */
 export interface StatsDetailsContext {
-  categoryId: number;
+  categoryId: number | null;
   startDate: string;
   endDate: string;
   type: 'expense' | 'income';
@@ -82,6 +83,7 @@ export interface StatsFilterState {
   displayType: 'expense' | 'income';
   currentDateIso: string;
   selectedDateStr: string | null;
+  selectedWeekIndex: number | null;
 }
 
 /**

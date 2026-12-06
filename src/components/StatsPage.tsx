@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Chart,
+  ArcElement,
   BarController,
   BarElement,
   CategoryScale,
+  DoughnutController,
   LinearScale,
   Legend,
   Tooltip,
@@ -11,30 +13,59 @@ import {
 import dayjs from 'dayjs';
 import { useApp } from '@/context/AppContext';
 import { useI18n } from '@/i18n';
+import type { Transaction } from '@/types';
+import {
+  buildCategoryBreakdown,
+  buildDailyBuckets,
+  buildMonthlyHeatmapCells,
+  filterTransactionsByDateRange,
+  formatCompactAmount,
+  getPeriodBounds,
+  getTodayStr,
+  normalizeDateStr,
+  shiftPeriodDate,
+  type CategoryBreakdownItem,
+  type DailyBucket,
+} from '@/utils/statsUtils';
 
-// Register Chart.js components
-Chart.register(BarController, BarElement, CategoryScale, LinearScale, Legend, Tooltip);
-Chart.defaults.font.family = "'open粉圓', 'Pixelify Sans', sans-serif";
-Chart.defaults.color = '#FFFFFF';
+Chart.register(
+  ArcElement,
+  BarController,
+  BarElement,
+  CategoryScale,
+  DoughnutController,
+  LinearScale,
+  Legend,
+  Tooltip
+);
 
-interface DailyItem {
-  dateStr: string;
-  dayNum: number;
-  dayLabel: string;
-  fullDateLabel: string;
-  weekdayLabel: string;
-  amount: number;
-  txCount: number;
-  isToday: boolean;
-  isWeekend: boolean;
-}
+const CATEGORY_PALETTE = [
+  '#f87171', // red-400
+  '#facc15', // yellow-400
+  '#34d399', // emerald-400
+  '#60a5fa', // blue-400
+  '#fb923c', // orange-400
+  '#c084fc', // purple-400
+  '#2dd4bf', // teal-400
+  '#f472b6', // pink-400
+  '#a3e635', // lime-400
+  '#94a3b8', // slate-400
+];
 
-interface DailyStats {
-  total: number;
-  dailyAvg: number;
-  activeDays: number;
-  totalDays: number;
-  peakDay: DailyItem | null;
+const WEEKDAY_HEADERS_ZH = ['一', '二', '三', '四', '五', '六', '日'];
+const WEEKDAY_HEADERS_EN = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+
+function formatDeltaBadge(current: number, prev: number) {
+  if (prev === 0) {
+    return current === 0 ? { text: '-', direction: 'flat' as const } : { text: 'NEW', direction: 'flat' as const };
+  }
+  const diff = current - prev;
+  if (diff === 0) return { text: '0%', direction: 'flat' as const };
+  const pct = Math.round((diff / Math.abs(prev)) * 100);
+  return {
+    text: `${diff > 0 ? '▲' : '▼'} ${pct > 0 ? '+' : ''}${pct}%`,
+    direction: diff > 0 ? ('up' as const) : ('down' as const),
+  };
 }
 
 export const StatsPage: React.FC = () => {
@@ -44,24 +75,37 @@ export const StatsPage: React.FC = () => {
     setStatsDetailsContext,
     statsFilterState,
     setStatsFilterState,
+    openEditTransactionModal,
+    settings,
   } = useApp();
   const { t, language } = useI18n();
 
-  const chartCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const chartInstanceRef = useRef<Chart<'bar'> | null>(null);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const barCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const barChartRef = useRef<Chart<'bar'> | null>(null);
+
+  const doughnutCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const doughnutChartRef = useRef<Chart<'doughnut'> | null>(null);
+
+  const [activeCategoryKey, setActiveCategoryKey] = useState<string | null>(null);
 
   const timeRange = statsFilterState.timeRange;
   const displayType = statsFilterState.displayType;
   const selectedDateStr = statsFilterState.selectedDateStr;
-  const currentDate = useMemo(() => new Date(statsFilterState.currentDateIso), [statsFilterState.currentDateIso]);
+  const currentDateIso = statsFilterState.currentDateIso;
+
+  const chartFontFamily =
+    settings.fontFamily === 'zen-maru'
+      ? "'Zen Maru Gothic', sans-serif"
+      : "'Iansui', sans-serif";
 
   const setTimeRange = (range: 'weekly' | 'monthly') => {
     setStatsFilterState((prev) => ({
       ...prev,
       timeRange: range,
       selectedDateStr: null,
+      selectedWeekIndex: null,
     }));
+    setActiveCategoryKey(null);
   };
 
   const setDisplayType = (type: 'expense' | 'income') => {
@@ -69,9 +113,12 @@ export const StatsPage: React.FC = () => {
       ...prev,
       displayType: type,
     }));
+    setActiveCategoryKey(null);
   };
 
-  const setSelectedDateStr = (dateStrOrUpdater: string | null | ((prev: string | null) => string | null)) => {
+  const setSelectedDateStr = (
+    dateStrOrUpdater: string | null | ((prev: string | null) => string | null)
+  ) => {
     setStatsFilterState((prev) => ({
       ...prev,
       selectedDateStr:
@@ -79,59 +126,72 @@ export const StatsPage: React.FC = () => {
           ? dateStrOrUpdater(prev.selectedDateStr)
           : dateStrOrUpdater,
     }));
+    setActiveCategoryKey(null);
   };
 
-  const setCurrentDate = (d: Date) => {
+  const shiftPeriod = (direction: -1 | 1) => {
+    const nextIso = shiftPeriodDate(currentDateIso, timeRange, direction);
     setStatsFilterState((prev) => ({
       ...prev,
-      currentDateIso: d.toISOString(),
+      currentDateIso: nextIso,
       selectedDateStr: null,
+      selectedWeekIndex: null,
     }));
+    setActiveCategoryKey(null);
   };
 
-  const dateRange = useMemo(() => {
-    const d = new Date(currentDate);
-    let startDate: Date;
-    let endDate: Date;
+  const goToCurrentPeriod = () => {
+    setStatsFilterState((prev) => ({
+      ...prev,
+      currentDateIso: getTodayStr(),
+      selectedDateStr: null,
+      selectedWeekIndex: null,
+    }));
+    setActiveCategoryKey(null);
+  };
 
-    if (timeRange === 'monthly') {
-      startDate = new Date(d.getFullYear(), d.getMonth(), 1);
-      endDate = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59, 999);
-    } else {
-      // Weekly: start on Monday
-      const day = d.getDay();
-      const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-      startDate = new Date(d.setDate(diff));
-      startDate.setHours(0, 0, 0, 0);
-      endDate = new Date(startDate);
-      endDate.setDate(startDate.getDate() + 6);
-      endDate.setHours(23, 59, 59, 999);
-    }
-    return { startDate, endDate };
-  }, [currentDate, timeRange]);
+  // Timezone-safe YYYY-MM-DD period boundaries
+  const periodBounds = useMemo(
+    () => getPeriodBounds(currentDateIso, timeRange),
+    [currentDateIso, timeRange]
+  );
 
   const currentPeriodLabel = useMemo(() => {
-    const { startDate, endDate } = dateRange;
-    const locale = language === 'zh-TW' ? 'zh-TW' : 'en-US';
+    const start = dayjs(periodBounds.startStr);
+    const end = dayjs(periodBounds.endStr);
     if (timeRange === 'monthly') {
-      return startDate.toLocaleDateString(locale, { year: 'numeric', month: 'long' });
-    } else {
-      const startStr = startDate.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' });
-      const endStr = endDate.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' });
-      return `${startStr} - ${endStr}`;
+      if (language === 'zh-TW') {
+        return `${start.year()}年${start.month() + 1}月`;
+      }
+      return start.toDate().toLocaleDateString('en-US', { year: 'numeric', month: 'long' });
     }
-  }, [dateRange, language, timeRange]);
+    return `${start.month() + 1}/${start.date()} - ${end.month() + 1}/${end.date()}`;
+  }, [periodBounds, language, timeRange]);
 
-  const filteredTransactions = useMemo(() => {
-    const { startDate, endDate } = dateRange;
-    return transactionsWithDetails.filter((tItem) => {
-      const txDate = new Date(tItem.date);
-      return txDate >= startDate && txDate <= endDate;
-    });
-  }, [dateRange, transactionsWithDetails]);
+  // Transactions strictly within current and previous period
+  const periodTransactions = useMemo(
+    () =>
+      filterTransactionsByDateRange(
+        transactionsWithDetails,
+        periodBounds.startStr,
+        periodBounds.endStr
+      ),
+    [transactionsWithDetails, periodBounds.startStr, periodBounds.endStr]
+  );
 
+  const prevPeriodTransactions = useMemo(
+    () =>
+      filterTransactionsByDateRange(
+        transactionsWithDetails,
+        periodBounds.prevStartStr,
+        periodBounds.prevEndStr
+      ),
+    [transactionsWithDetails, periodBounds.prevStartStr, periodBounds.prevEndStr]
+  );
+
+  // Current & previous period income / expense / balance summaries
   const summary = useMemo(() => {
-    return filteredTransactions.reduce(
+    return periodTransactions.reduce(
       (acc, tx) => {
         if (tx.categoryType === 'income') {
           acc.income += tx.amount;
@@ -143,199 +203,151 @@ export const StatsPage: React.FC = () => {
       },
       { income: 0, expense: 0, balance: 0 }
     );
-  }, [filteredTransactions]);
+  }, [periodTransactions]);
 
-  // Generate continuous daily data for the selected period
-  const dailyData: DailyItem[] = useMemo(() => {
-    const { startDate, endDate } = dateRange;
-    const days: DailyItem[] = [];
-
-    const todayStr = dayjs().format('YYYY-MM-DD');
-    const cur = new Date(startDate);
-    const end = new Date(endDate);
-
-    const amountMap: Record<string, { total: number; count: number }> = {};
-    filteredTransactions
-      .filter((tx) => tx.categoryType === displayType)
-      .forEach((tx) => {
-        const dStr = dayjs(tx.date).format('YYYY-MM-DD');
-        if (!amountMap[dStr]) {
-          amountMap[dStr] = { total: 0, count: 0 };
+  const prevSummary = useMemo(() => {
+    return prevPeriodTransactions.reduce(
+      (acc, tx) => {
+        if (tx.categoryType === 'income') {
+          acc.income += tx.amount;
+        } else {
+          acc.expense += tx.amount;
         }
-        amountMap[dStr].total += tx.amount;
-        amountMap[dStr].count += 1;
-      });
+        acc.balance = acc.income - acc.expense;
+        return acc;
+      },
+      { income: 0, expense: 0, balance: 0 }
+    );
+  }, [prevPeriodTransactions]);
 
-    const weekdaysZh = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
-    const weekdaysEn = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const isZh = language === 'zh-TW';
+  const incomeDelta = useMemo(
+    () => formatDeltaBadge(summary.income, prevSummary.income),
+    [summary.income, prevSummary.income]
+  );
+  const expenseDelta = useMemo(
+    () => formatDeltaBadge(summary.expense, prevSummary.expense),
+    [summary.expense, prevSummary.expense]
+  );
+  const balanceDelta = useMemo(
+    () => formatDeltaBadge(summary.balance, prevSummary.balance),
+    [summary.balance, prevSummary.balance]
+  );
 
-    while (cur <= end) {
-      const dStr = dayjs(cur).format('YYYY-MM-DD');
-      const dayNum = cur.getDate();
-      const monthNum = cur.getMonth() + 1;
-      const dayOfWeek = cur.getDay();
-      const wkLabel = isZh ? weekdaysZh[dayOfWeek] : weekdaysEn[dayOfWeek];
-      const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+  // Continuous daily buckets for the period
+  const dailyBuckets = useMemo(
+    () =>
+      buildDailyBuckets(
+        periodTransactions,
+        periodBounds.startStr,
+        periodBounds.endStr,
+        displayType,
+        language
+      ),
+    [periodTransactions, periodBounds.startStr, periodBounds.endStr, displayType, language]
+  );
 
-      const dayLabel =
-        timeRange === 'monthly'
-          ? `${dayNum}${isZh ? '日' : ''}`
-          : `${wkLabel} ${monthNum}/${dayNum}`;
+  // Monthly heatmap cells (Monday-first 7-column grid with outlier-resilient intensity)
+  const heatmapCells = useMemo(
+    () => (timeRange === 'monthly' ? buildMonthlyHeatmapCells(dailyBuckets) : []),
+    [timeRange, dailyBuckets]
+  );
 
-      const fullDateLabel = `${dStr} (${wkLabel})`;
-      const info = amountMap[dStr] || { total: 0, count: 0 };
-
-      days.push({
-        dateStr: dStr,
-        dayNum,
-        dayLabel,
-        fullDateLabel,
-        weekdayLabel: wkLabel,
-        amount: info.total,
-        txCount: info.count,
-        isToday: dStr === todayStr,
-        isWeekend,
-      });
-
-      cur.setDate(cur.getDate() + 1);
-    }
-
-    return days;
-  }, [dateRange, filteredTransactions, displayType, timeRange, language]);
-
-  // Calculate daily statistics insights
-  const dailyStats: DailyStats = useMemo(() => {
+  // Accurate daily insights using elapsedDays for current period
+  const dailyInsights = useMemo(() => {
     const total = displayType === 'expense' ? summary.expense : summary.income;
-    const totalDays = dailyData.length;
-    const activeDays = dailyData.filter((d) => d.amount > 0).length;
-    const avg = totalDays > 0 ? Math.round(total / totalDays) : 0;
-
-    let peakDay: DailyItem | null = null;
-    dailyData.forEach((d) => {
-      if (d.amount > 0 && (!peakDay || d.amount > peakDay.amount)) {
-        peakDay = d;
-      }
-    });
+    const denom = periodBounds.elapsedDays > 0 ? periodBounds.elapsedDays : periodBounds.totalDays;
+    const dailyAvg = denom > 0 ? Math.round(total / denom) : 0;
+    const activeDays = dailyBuckets.filter((d) => d.amount > 0).length;
+    const peakDay = dailyBuckets.reduce<DailyBucket | null>(
+      (best, d) => (d.amount > 0 && (!best || d.amount > best.amount) ? d : best),
+      null
+    );
 
     return {
       total,
-      dailyAvg: avg,
+      dailyAvg,
       activeDays,
-      totalDays,
+      totalDays: dailyBuckets.length,
+      elapsedDays: periodBounds.elapsedDays,
       peakDay,
     };
-  }, [dailyData, displayType, summary]);
+  }, [dailyBuckets, displayType, summary, periodBounds]);
 
-  // Category breakdown ranking (dynamically filtered when a date is selected from chart)
-  const categoryBreakdown = useMemo(() => {
-    // Filter transactions by selected date if one is clicked on the chart
-    const activeList = filteredTransactions.filter((tx) => {
-      if (tx.categoryType !== displayType) return false;
-      if (selectedDateStr) {
-        return dayjs(tx.date).format('YYYY-MM-DD') === selectedDateStr;
-      }
-      return true;
-    });
-
-    const totalAmount = activeList.reduce((sum, tx) => sum + tx.amount, 0);
-    if (totalAmount === 0 || activeList.length === 0) return [];
-
-    const map = new Map<
-      string,
-      { name: string; id: number; icon: string; amount: number }
-    >();
-
-    activeList.forEach((tx) => {
-      const catName = tx.categoryName;
-      if (!map.has(catName)) {
-        map.set(catName, {
-          name: catName,
-          id: tx.categoryId ?? 0,
-          icon: tx.categoryIcon || '📦',
-          amount: 0,
-        });
-      }
-      const entry = map.get(catName)!;
-      entry.amount += tx.amount;
-    });
-
-    return Array.from(map.values())
-      .sort((a, b) => b.amount - a.amount)
-      .map((item) => ({
-        ...item,
-        percentage: ((item.amount / totalAmount) * 100).toFixed(1),
-      }));
-  }, [displayType, filteredTransactions, selectedDateStr]);
-
-  // Auto-scroll to selected date or today in monthly view
-  useEffect(() => {
-    if (timeRange === 'monthly' && scrollContainerRef.current) {
-      let targetIndex = -1;
-      if (selectedDateStr) {
-        targetIndex = dailyData.findIndex((d) => d.dateStr === selectedDateStr);
-      }
-      if (targetIndex === -1) {
-        targetIndex = dailyData.findIndex((d) => d.isToday);
-      }
-
-      if (targetIndex >= 0) {
-        const barWidth = 22;
-        const targetScroll = Math.max(0, targetIndex * barWidth - 120);
-        scrollContainerRef.current.scrollTo({ left: targetScroll, behavior: 'smooth' });
-      }
+  // Scoped transactions for Doughnut Chart & Category Ranking (full period or clicked day)
+  const scopedTransactions = useMemo(() => {
+    if (selectedDateStr) {
+      return periodTransactions.filter((tx) => normalizeDateStr(tx.date) === selectedDateStr);
     }
-  }, [timeRange, dateRange, dailyData, selectedDateStr]);
+    return periodTransactions;
+  }, [periodTransactions, selectedDateStr]);
 
-  // Selected Day Details
+  const categoryBreakdown = useMemo(
+    () => buildCategoryBreakdown(scopedTransactions, displayType),
+    [scopedTransactions, displayType]
+  );
+
+  const scopedTotalAmount = useMemo(
+    () => categoryBreakdown.reduce((sum, item) => sum + item.amount, 0),
+    [categoryBreakdown]
+  );
+
+  const scopedTxCount = useMemo(
+    () => categoryBreakdown.reduce((sum, item) => sum + item.txCount, 0),
+    [categoryBreakdown]
+  );
+
   const selectedDayInfo = useMemo(() => {
     if (!selectedDateStr) return null;
-    return dailyData.find((d) => d.dateStr === selectedDateStr) || null;
-  }, [selectedDateStr, dailyData]);
+    return dailyBuckets.find((d) => d.dateStr === selectedDateStr) ?? null;
+  }, [selectedDateStr, dailyBuckets]);
 
-  // Daily Bar Chart Rendering
+  const activeCategoryItem = useMemo(() => {
+    if (!activeCategoryKey) return null;
+    return categoryBreakdown.find((c) => c.key === activeCategoryKey) ?? null;
+  }, [activeCategoryKey, categoryBreakdown]);
+
+  // Weekly 7-Day Bar Chart (rendered only in weekly mode)
   useEffect(() => {
-    if (chartInstanceRef.current) {
-      chartInstanceRef.current.destroy();
-      chartInstanceRef.current = null;
+    if (barChartRef.current) {
+      barChartRef.current.destroy();
+      barChartRef.current = null;
     }
 
-    if (!chartCanvasRef.current) return;
+    if (timeRange !== 'weekly' || !barCanvasRef.current) return;
+    const ctx = barCanvasRef.current.getContext('2d');
+    if (!ctx) return;
 
     const isExpense = displayType === 'expense';
     const isZh = language === 'zh-TW';
     const txUnitText = t('stats.txUnit');
+    const maxAmt = Math.max(...dailyBuckets.map((d) => d.amount), 0);
 
-    const labels = dailyData.map((d) => d.dayLabel);
-    const dataValues = dailyData.map((d) => d.amount);
+    const labels = dailyBuckets.map((d) => [
+      isZh ? d.weekdayLabel.replace('週', '') : d.weekdayLabel,
+      `${d.monthNum}/${d.dayNum}`,
+    ]);
+    const dataValues = dailyBuckets.map((d) => d.amount);
 
-    // Dynamic bar colors: highlight selected date, today, and peak day
-    const backgroundColors = dailyData.map((d) => {
-      const isSelected = selectedDateStr === d.dateStr;
-      if (isSelected) {
-        return '#facc15'; // yellow-400 for selected
-      }
+    const backgroundColors = dailyBuckets.map((d) => {
+      if (selectedDateStr === d.dateStr) return '#facc15';
+      if (d.amount === 0) return 'rgba(75, 85, 99, 0.35)';
       if (isExpense) {
-        if (d.isToday) return '#fb7185'; // rose-400 for today
-        if (dailyStats.peakDay?.dateStr === d.dateStr && d.amount > 0) return '#ef4444'; // deep red for peak
-        return d.amount > 0 ? '#f87171' : 'rgba(75, 85, 99, 0.4)'; // red-400 or muted placeholder
-      } else {
-        if (d.isToday) return '#86efac'; // green-300 for today
-        if (dailyStats.peakDay?.dateStr === d.dateStr && d.amount > 0) return '#22c55e'; // deep green for peak
-        return d.amount > 0 ? '#4ade80' : 'rgba(75, 85, 99, 0.4)'; // green-400 or muted placeholder
+        if (d.amount === maxAmt && maxAmt > 0) return '#ef4444';
+        if (d.isToday) return '#fb7185';
+        return '#f87171';
       }
+      if (d.amount === maxAmt && maxAmt > 0) return '#22c55e';
+      if (d.isToday) return '#86efac';
+      return '#4ade80';
     });
 
-    const borderColors = dailyData.map((d) => {
-      const isSelected = selectedDateStr === d.dateStr;
-      if (isSelected) return '#ffffff';
+    const borderColors = dailyBuckets.map((d) => {
+      if (selectedDateStr === d.dateStr) return '#ffffff';
+      if (d.isToday) return '#facc15';
       return d.amount > 0 ? '#1e1e1e' : 'transparent';
     });
 
-    const ctx = chartCanvasRef.current.getContext('2d');
-    if (!ctx) return;
-
-    chartInstanceRef.current = new Chart(ctx, {
+    barChartRef.current = new Chart(ctx, {
       type: 'bar',
       data: {
         labels,
@@ -346,96 +358,83 @@ export const StatsPage: React.FC = () => {
             backgroundColor: backgroundColors,
             borderColor: borderColors,
             borderWidth: 2,
-            borderRadius: 2,
+            borderRadius: 0,
             borderSkipped: false,
-            barThickness: timeRange === 'monthly' ? 14 : undefined,
-            maxBarThickness: timeRange === 'monthly' ? 18 : 36,
+            maxBarThickness: 34,
           },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        onClick: (_event, elements) => {
-          if (elements.length > 0) {
-            const index = elements[0].index;
-            const clickedDay = dailyData[index];
-            if (clickedDay) {
-              setSelectedDateStr((prev) => (prev === clickedDay.dateStr ? null : clickedDay.dateStr));
-            }
+        interaction: {
+          mode: 'index',
+          intersect: false,
+        },
+        onClick: (event, elements, chart) => {
+          let index = elements[0]?.index;
+          if (index === undefined && event.native) {
+            const nearest = chart.getElementsAtEventForMode(
+              event.native,
+              'index',
+              { intersect: false },
+              true
+            );
+            index = nearest[0]?.index;
+          }
+          if (index === undefined) return;
+          const clickedDay = dailyBuckets[index];
+          if (clickedDay) {
+            setSelectedDateStr((prev) =>
+              prev === clickedDay.dateStr ? null : clickedDay.dateStr
+            );
           }
         },
         plugins: {
-          legend: {
-            display: false,
-          },
+          legend: { display: false },
           tooltip: {
             enabled: true,
-            backgroundColor: '#1f2937',
+            backgroundColor: '#111827',
             titleColor: '#facc15',
-            titleFont: {
-              family: "'open粉圓', 'Pixelify Sans', sans-serif",
-              size: 13,
-              weight: 'bold',
-            },
+            titleFont: { family: chartFontFamily, size: 13, weight: 'bold' },
             bodyColor: '#ffffff',
-            bodyFont: {
-              family: "'open粉圓', 'Pixelify Sans', sans-serif",
-              size: 13,
-            },
+            bodyFont: { family: chartFontFamily, size: 13 },
             borderColor: '#1e1e1e',
             borderWidth: 2,
             padding: 8,
             displayColors: false,
             callbacks: {
-              title: (contexts) => {
-                const idx = contexts[0].dataIndex;
-                const d = dailyData[idx];
-                return d ? d.fullDateLabel : '';
-              },
+              title: (contexts) => dailyBuckets[contexts[0]?.dataIndex ?? 0]?.fullDateLabel ?? '',
               label: (context) => {
-                const idx = context.dataIndex;
-                const d = dailyData[idx];
-                const typeLabel = isExpense ? (isZh ? '支出' : 'Expense') : isZh ? '收入' : 'Income';
-                const amt = (context.parsed.y ?? 0).toLocaleString();
-                const count = d?.txCount ?? 0;
-                return `${typeLabel}: $${amt} (${count} ${txUnitText})`;
+                const d = dailyBuckets[context.dataIndex];
+                const typeLabel = isExpense ? t('stats.expense') : t('stats.income');
+                return `${typeLabel}: $${(context.parsed.y ?? 0).toLocaleString()} (${d?.txCount ?? 0} ${txUnitText})`;
               },
             },
           },
         },
         scales: {
           x: {
-            grid: {
-              display: false,
-            },
+            grid: { display: false },
             ticks: {
               color: (context) => {
-                const idx = context.index;
-                const d = dailyData[idx];
-                if (d?.isToday) return '#facc15';
-                if (d?.isWeekend) return '#93c5fd'; // blue tint for weekends
+                const d = dailyBuckets[context.index];
+                if (d?.dateStr === selectedDateStr || d?.isToday) return '#facc15';
+                if (d?.isWeekend) return '#93c5fd';
                 return '#d1d5db';
               },
-              font: {
-                family: "'open粉圓', 'Pixelify Sans', sans-serif",
-                size: timeRange === 'monthly' ? 10 : 12,
-              },
+              font: { family: chartFontFamily, size: 11, weight: 'bold' },
               maxRotation: 0,
               minRotation: 0,
             },
           },
           y: {
             beginAtZero: true,
-            grid: {
-              color: 'rgba(255, 255, 255, 0.08)',
-            },
+            grid: { color: 'rgba(255, 255, 255, 0.08)' },
             ticks: {
               color: '#9ca3af',
-              font: {
-                family: "'open粉圓', 'Pixelify Sans', sans-serif",
-                size: 10,
-              },
+              maxTicksLimit: 5,
+              font: { family: chartFontFamily, size: 10 },
               callback: (value) => {
                 const val = Number(value);
                 if (val >= 10000) return `${(val / 10000).toFixed(1)}w`;
@@ -450,61 +449,182 @@ export const StatsPage: React.FC = () => {
     });
 
     return () => {
-      if (chartInstanceRef.current) {
-        chartInstanceRef.current.destroy();
-        chartInstanceRef.current = null;
+      if (barChartRef.current) {
+        barChartRef.current.destroy();
+        barChartRef.current = null;
       }
     };
-  }, [dailyData, displayType, language, selectedDateStr, timeRange, dailyStats, t]);
+  }, [timeRange, dailyBuckets, displayType, language, selectedDateStr, chartFontFamily, t]);
 
-  const prevPeriod = () => {
-    const d = new Date(currentDate);
-    if (timeRange === 'monthly') {
-      d.setMonth(d.getMonth() - 1);
-    } else {
-      d.setDate(d.getDate() - 7);
+  // Category Breakdown Doughnut Chart
+  useEffect(() => {
+    if (doughnutChartRef.current) {
+      doughnutChartRef.current.destroy();
+      doughnutChartRef.current = null;
     }
-    setCurrentDate(d);
-    setSelectedDateStr(null);
-  };
 
-  const nextPeriod = () => {
-    const d = new Date(currentDate);
-    if (timeRange === 'monthly') {
-      d.setMonth(d.getMonth() + 1);
-    } else {
-      d.setDate(d.getDate() + 7);
-    }
-    setCurrentDate(d);
-    setSelectedDateStr(null);
-  };
+    if (categoryBreakdown.length === 0 || !doughnutCanvasRef.current) return;
+    const ctx = doughnutCanvasRef.current.getContext('2d');
+    if (!ctx) return;
 
-  const viewDetails = (item: { id: number }) => {
-    let startDateStr = dateRange.startDate.toISOString();
-    let endDateStr = dateRange.endDate.toISOString();
+    const labels = categoryBreakdown.map((item) => item.name);
+    const dataValues = categoryBreakdown.map((item) => item.amount);
+    const colors = categoryBreakdown.map(
+      (_, idx) => CATEGORY_PALETTE[idx % CATEGORY_PALETTE.length]
+    );
+    const offsets = categoryBreakdown.map((item) =>
+      activeCategoryKey && item.key === activeCategoryKey ? 10 : 0
+    );
+    const borderColors = categoryBreakdown.map((item) =>
+      activeCategoryKey && item.key === activeCategoryKey ? '#ffffff' : '#1e1e1e'
+    );
 
-    if (selectedDateStr) {
-      startDateStr = new Date(`${selectedDateStr}T00:00:00`).toISOString();
-      endDateStr = new Date(`${selectedDateStr}T23:59:59.999`).toISOString();
-    }
+    doughnutChartRef.current = new Chart(ctx, {
+      type: 'doughnut',
+      data: {
+        labels,
+        datasets: [
+          {
+            data: dataValues,
+            backgroundColor: colors,
+            borderColor: borderColors,
+            borderWidth: 2,
+            offset: offsets,
+            hoverOffset: 8,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: '64%',
+        layout: {
+          padding: 10,
+        },
+        onClick: (_event, elements) => {
+          if (elements.length > 0) {
+            const idx = elements[0].index;
+            const clicked = categoryBreakdown[idx];
+            if (clicked) {
+              setActiveCategoryKey((prev) => (prev === clicked.key ? null : clicked.key));
+            }
+          }
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            enabled: true,
+            backgroundColor: '#111827',
+            titleColor: '#facc15',
+            titleFont: { family: chartFontFamily, size: 13, weight: 'bold' },
+            bodyColor: '#ffffff',
+            bodyFont: { family: chartFontFamily, size: 13 },
+            borderColor: '#1e1e1e',
+            borderWidth: 2,
+            padding: 8,
+            displayColors: true,
+            callbacks: {
+              label: (context) => {
+                const item = categoryBreakdown[context.dataIndex];
+                if (!item) return '';
+                return ` $${item.amount.toLocaleString()} (${item.percentageText}%)`;
+              },
+            },
+          },
+        },
+        animation: false,
+      },
+    });
+
+    return () => {
+      if (doughnutChartRef.current) {
+        doughnutChartRef.current.destroy();
+        doughnutChartRef.current = null;
+      }
+    };
+  }, [categoryBreakdown, activeCategoryKey, chartFontFamily]);
+
+  const openCategoryDetailsPage = (item: CategoryBreakdownItem) => {
+    const startDate = selectedDateStr ?? periodBounds.startStr;
+    const endDate = selectedDateStr ?? periodBounds.endStr;
 
     setStatsDetailsContext({
-      categoryId: item.id,
-      startDate: startDateStr,
-      endDate: endDateStr,
+      categoryId: item.categoryId,
+      startDate,
+      endDate,
       type: displayType,
     });
     setCurrentPage('categoryDetails');
   };
 
-  // Min width calculation for scrollable monthly bar chart (ensuring high visual clarity)
-  const chartCanvasMinWidth = useMemo(() => {
-    if (timeRange === 'monthly') {
-      // 31 days * 22px gives ample space for each day bar and label
-      return `${Math.max(dailyData.length * 22, 660)}px`;
+  const getHeatmapCellClasses = (intensity: 0 | 1 | 2 | 3 | 4, isSelected: boolean) => {
+    if (isSelected) {
+      return 'bg-yellow-400 text-black';
     }
-    return '100%';
-  }, [timeRange, dailyData.length]);
+    if (displayType === 'expense') {
+      switch (intensity) {
+        case 4:
+          return 'bg-rose-400 text-black';
+        case 3:
+          return 'bg-red-500 text-white';
+        case 2:
+          return 'bg-red-700/90 text-white';
+        case 1:
+          return 'bg-red-950/90 text-red-200';
+        default:
+          return 'bg-gray-800/80 text-gray-500';
+      }
+    }
+    switch (intensity) {
+      case 4:
+        return 'bg-emerald-300 text-black';
+      case 3:
+        return 'bg-green-500 text-black';
+      case 2:
+        return 'bg-green-700/90 text-white';
+      case 1:
+        return 'bg-green-950/90 text-green-200';
+      default:
+        return 'bg-gray-800/80 text-gray-500';
+    }
+  };
+
+  // Savings / Expense ratio bar values
+  const ratioMetrics = useMemo(() => {
+    if (summary.income <= 0) {
+      return {
+        hasIncome: false,
+        spentPct: 0,
+        savingsPct: 0,
+        barSpentWidth: 0,
+      };
+    }
+    const spentPct = Math.round((summary.expense / summary.income) * 100);
+    const savingsPct = Math.max(0, 100 - spentPct);
+    const barSpentWidth = Math.min(100, Math.max(0, spentPct));
+    return {
+      hasIncome: true,
+      spentPct,
+      savingsPct,
+      barSpentWidth,
+    };
+  }, [summary.income, summary.expense]);
+
+  const prevCompareLabel =
+    timeRange === 'monthly' ? t('stats.vsPrevMonth') : t('stats.vsPrevWeek');
+
+  const weekdayHeaders = language === 'zh-TW' ? WEEKDAY_HEADERS_ZH : WEEKDAY_HEADERS_EN;
+
+  const breakdownHeading = useMemo(() => {
+    const baseLabel =
+      displayType === 'expense' ? t('stats.expenseDetails') : t('stats.incomeDetails');
+    if (selectedDayInfo) {
+      return `${selectedDayInfo.monthNum}/${selectedDayInfo.dayNum} ${baseLabel}`;
+    }
+    return `${t('stats.categoryShareTitle')} · ${
+      displayType === 'expense' ? t('stats.expense') : t('stats.income')
+    }`;
+  }, [displayType, selectedDayInfo, t]);
 
   return (
     <div className="space-y-4">
@@ -514,16 +634,16 @@ export const StatsPage: React.FC = () => {
         <button
           id="go-to-search-btn"
           onClick={() => setCurrentPage('search')}
-          className="p-2 text-white transition-transform transform active:translate-y-px active:translate-x-px"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-white transition-transform active:translate-y-px active:translate-x-px"
           aria-label="Search"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
             fill="none"
             viewBox="0 0 24 24"
-            strokeWidth="1.5"
+            strokeWidth="2"
             stroke="currentColor"
-            className="w-8 h-8"
+            className="w-7 h-7"
           >
             <path
               strokeLinecap="round"
@@ -535,260 +655,559 @@ export const StatsPage: React.FC = () => {
       </div>
 
       {/* Period Navigation */}
-      <div className="p-4 bg-gray-700 pixel-border space-y-4">
+      <div className="p-4 bg-gray-700 pixel-border space-y-3">
         <div className="flex space-x-2">
           <button
-            onClick={() => {
-              setTimeRange('weekly');
-              setSelectedDateStr(null);
-            }}
-            className={`flex-1 px-4 py-2 text-lg font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm ${
-              timeRange === 'weekly' ? 'bg-yellow-400 text-black' : 'bg-gray-500'
+            onClick={() => setTimeRange('weekly')}
+            className={`flex-1 min-h-[44px] px-4 py-2 text-base font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm whitespace-nowrap ${
+              timeRange === 'weekly' ? 'bg-yellow-400 text-black' : 'bg-gray-600 text-gray-200'
             }`}
           >
             {t('stats.weekly')}
           </button>
           <button
-            onClick={() => {
-              setTimeRange('monthly');
-              setSelectedDateStr(null);
-            }}
-            className={`flex-1 px-4 py-2 text-lg font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm ${
-              timeRange === 'monthly' ? 'bg-yellow-400 text-black' : 'bg-gray-500'
+            onClick={() => setTimeRange('monthly')}
+            className={`flex-1 min-h-[44px] px-4 py-2 text-base font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm whitespace-nowrap ${
+              timeRange === 'monthly' ? 'bg-yellow-400 text-black' : 'bg-gray-600 text-gray-200'
             }`}
           >
             {t('stats.monthly')}
           </button>
         </div>
-        <div className="flex justify-between items-center">
+
+        <div className="flex justify-between items-center gap-2">
           <button
-            onClick={prevPeriod}
-            className="px-4 py-2 text-lg font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm bg-gray-500"
+            onClick={() => shiftPeriod(-1)}
+            aria-label="Previous period"
+            className="min-h-[44px] min-w-[44px] px-3 py-2 text-lg font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm bg-gray-600 text-white"
           >
             &lt;
           </button>
-          <h2 className="text-xl font-bold text-center">{currentPeriodLabel}</h2>
+
+          <div className="flex flex-col items-center min-w-0">
+            <h2 className="text-xl font-bold text-center tabular-nums truncate">
+              {currentPeriodLabel}
+            </h2>
+            {!periodBounds.isCurrentPeriod && (
+              <button
+                onClick={goToCurrentPeriod}
+                className="text-xs font-bold text-yellow-300 underline hover:text-yellow-200 mt-0.5 whitespace-nowrap"
+              >
+                {t('stats.backToCurrent')}
+              </button>
+            )}
+          </div>
+
           <button
-            onClick={nextPeriod}
-            className="px-4 py-2 text-lg font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm bg-gray-500"
+            onClick={() => shiftPeriod(1)}
+            aria-label="Next period"
+            className="min-h-[44px] min-w-[44px] px-3 py-2 text-lg font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm bg-gray-600 text-white"
           >
             &gt;
           </button>
         </div>
       </div>
 
-      {/* Summary overview cards */}
-      <div className="p-4 bg-gray-700 pixel-border grid grid-cols-3 gap-2 text-center">
-        <div>
-          <p className="text-gray-400 text-xs font-bold">{t('stats.totalIncome')}</p>
-          <p className="text-lg font-bold text-green-400">${summary.income.toLocaleString()}</p>
+      {/* Overview Summary Card with MoM/WoW Deltas & Pixel Savings Ratio Bar */}
+      <div className="p-4 bg-gray-700 pixel-border space-y-3">
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="min-w-0">
+            <p className="text-gray-300 text-xs font-bold">{t('stats.totalIncome')}</p>
+            <p className="text-lg font-bold text-green-400 tabular-nums truncate">
+              ${summary.income.toLocaleString()}
+            </p>
+            <p
+              className={`text-[11px] font-bold tabular-nums ${
+                incomeDelta.direction === 'up'
+                  ? 'text-green-300'
+                  : incomeDelta.direction === 'down'
+                    ? 'text-red-300'
+                    : 'text-gray-400'
+              }`}
+            >
+              {incomeDelta.text}
+            </p>
+          </div>
+
+          <div className="min-w-0">
+            <p className="text-gray-300 text-xs font-bold">{t('stats.totalExpense')}</p>
+            <p className="text-lg font-bold text-red-400 tabular-nums truncate">
+              ${summary.expense.toLocaleString()}
+            </p>
+            <p
+              className={`text-[11px] font-bold tabular-nums ${
+                expenseDelta.direction === 'down'
+                  ? 'text-green-300'
+                  : expenseDelta.direction === 'up'
+                    ? 'text-red-300'
+                    : 'text-gray-400'
+              }`}
+            >
+              {expenseDelta.text}
+            </p>
+          </div>
+
+          <div className="min-w-0">
+            <p className="text-gray-300 text-xs font-bold">{t('stats.balance')}</p>
+            <p
+              className={`text-lg font-bold tabular-nums truncate ${
+                summary.balance >= 0 ? 'text-yellow-400' : 'text-red-400'
+              }`}
+            >
+              {summary.balance < 0 ? '-' : ''}${Math.abs(summary.balance).toLocaleString()}
+            </p>
+            <p
+              className={`text-[11px] font-bold tabular-nums ${
+                balanceDelta.direction === 'up'
+                  ? 'text-green-300'
+                  : balanceDelta.direction === 'down'
+                    ? 'text-red-300'
+                    : 'text-gray-400'
+              }`}
+            >
+              {balanceDelta.text}
+            </p>
+          </div>
         </div>
-        <div>
-          <p className="text-gray-400 text-xs font-bold">{t('stats.totalExpense')}</p>
-          <p className="text-lg font-bold text-red-400">${summary.expense.toLocaleString()}</p>
-        </div>
-        <div>
-          <p className="text-gray-400 text-xs font-bold">{t('stats.balance')}</p>
-          <p
-            className={`text-lg font-bold ${
-              summary.balance >= 0 ? 'text-yellow-400' : 'text-red-400'
-            }`}
-          >
-            ${summary.balance.toLocaleString()}
-          </p>
+
+        {/* Pixel Income-vs-Expense Ratio Bar */}
+        <div className="pt-3 border-t border-gray-600 space-y-1.5">
+          <div className="flex justify-between items-center text-xs gap-2">
+            <span className="font-bold text-gray-300">
+              {t('stats.ratioBarLabel')}
+              <span className="text-gray-400 font-normal"> · {prevCompareLabel}</span>
+            </span>
+            {ratioMetrics.hasIncome ? (
+              <span className="font-bold tabular-nums text-gray-200">
+                {summary.balance >= 0 ? (
+                  <>
+                    <span className="text-red-300">
+                      {t('stats.expense')} {ratioMetrics.spentPct}%
+                    </span>
+                    <span className="text-gray-500 mx-1">/</span>
+                    <span className="text-green-300">
+                      {t('stats.savingsRate')} {ratioMetrics.savingsPct}%
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-red-400">
+                    {t('stats.deficit')} ${Math.abs(summary.balance).toLocaleString()} (
+                    {ratioMetrics.spentPct}%)
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-gray-400 tabular-nums">
+                {t('stats.noIncomePeriodSummary')} ·{' '}
+                {t('stats.totalTxCount').replace('{count}', String(periodTransactions.length))}
+              </span>
+            )}
+          </div>
+
+          <div className="w-full h-3 bg-gray-900 border-2 border-[#1e1e1e] flex overflow-hidden">
+            {ratioMetrics.hasIncome ? (
+              <>
+                <div
+                  className="h-full bg-red-400"
+                  style={{ width: `${ratioMetrics.barSpentWidth}%` }}
+                />
+                {ratioMetrics.barSpentWidth < 100 && (
+                  <div
+                    className="h-full bg-green-400"
+                    style={{ width: `${100 - ratioMetrics.barSpentWidth}%` }}
+                  />
+                )}
+              </>
+            ) : (
+              <div
+                className="h-full bg-red-400/70"
+                style={{ width: summary.expense > 0 ? '100%' : '0%' }}
+              />
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Daily Bar Chart Section */}
+      {/* Heatmap Calendar (Monthly) / 7-Day Bar Chart (Weekly) */}
       <div className="p-4 bg-gray-700 pixel-border space-y-3">
-        {/* Expense / Income analysis tabs */}
+        {/* Expense / Income Analysis Tabs */}
         <div className="flex space-x-2">
           <button
-            onClick={() => {
-              setDisplayType('expense');
-              setSelectedDateStr(null);
-            }}
-            className={`flex-1 px-3 py-2 text-base font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm ${
-              displayType === 'expense' ? 'bg-red-500 text-white' : 'bg-gray-500 text-gray-300'
+            onClick={() => setDisplayType('expense')}
+            className={`flex-1 min-h-[44px] px-3 py-2 text-base font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm whitespace-nowrap ${
+              displayType === 'expense'
+                ? 'bg-red-500 text-white'
+                : 'bg-gray-600 text-gray-300'
             }`}
           >
             {t('stats.expenseAnalysis')}
           </button>
           <button
-            onClick={() => {
-              setDisplayType('income');
-              setSelectedDateStr(null);
-            }}
-            className={`flex-1 px-3 py-2 text-base font-bold transition-transform transform active:translate-y-px active:translate-x-px pixel-border-sm ${
-              displayType === 'income' ? 'bg-green-500 text-white' : 'bg-gray-500 text-gray-300'
+            onClick={() => setDisplayType('income')}
+            className={`flex-1 min-h-[44px] px-3 py-2 text-base font-bold transition-transform active:translate-y-px active:translate-x-px pixel-border-sm whitespace-nowrap ${
+              displayType === 'income'
+                ? 'bg-green-500 text-black'
+                : 'bg-gray-600 text-gray-300'
             }`}
           >
             {t('stats.incomeAnalysis')}
           </button>
         </div>
 
-        {/* Daily Insights Header */}
-        <div className="bg-gray-800 p-2.5 pixel-border-sm grid grid-cols-3 gap-2 text-center text-xs">
-          <div>
+        {/* 3-Column Daily Insights Strip */}
+        <div className="grid grid-cols-3 gap-2 text-center text-xs py-2 border-y border-gray-600">
+          <div className="min-w-0">
             <span className="text-gray-400 block">{t('stats.dailyAverage')}</span>
-            <span className={`font-bold text-sm ${displayType === 'expense' ? 'text-red-400' : 'text-green-400'}`}>
-              ${dailyStats.dailyAvg.toLocaleString()}
+            <span
+              className={`font-bold text-sm tabular-nums ${
+                displayType === 'expense' ? 'text-red-400' : 'text-green-400'
+              }`}
+            >
+              ${dailyInsights.dailyAvg.toLocaleString()}
             </span>
+            {periodBounds.isCurrentPeriod && (
+              <span className="block text-[10px] text-gray-400 tabular-nums">
+                {t('stats.elapsedDaysHint')
+                  .replace('{elapsed}', String(dailyInsights.elapsedDays))
+                  .replace('{total}', String(dailyInsights.totalDays))}
+              </span>
+            )}
           </div>
-          <div>
+
+          <div className="min-w-0">
             <span className="text-gray-400 block">{t('stats.maxDay')}</span>
-            <span className={`font-bold text-sm truncate block ${displayType === 'expense' ? 'text-red-400' : 'text-green-400'}`}>
-              {dailyStats.peakDay
-                ? `${dailyStats.peakDay.dayLabel} $${dailyStats.peakDay.amount.toLocaleString()}`
+            <span
+              className={`font-bold text-sm tabular-nums truncate block ${
+                displayType === 'expense' ? 'text-red-400' : 'text-green-400'
+              }`}
+            >
+              {dailyInsights.peakDay
+                ? `${dailyInsights.peakDay.monthNum}/${dailyInsights.peakDay.dayNum} $${dailyInsights.peakDay.amount.toLocaleString()}`
                 : '-'}
             </span>
           </div>
-          <div>
+
+          <div className="min-w-0">
             <span className="text-gray-400 block">{t('stats.activeDays')}</span>
-            <span className="font-bold text-sm text-yellow-400">
-              {dailyStats.activeDays} / {dailyStats.totalDays} {t('stats.day') || '天'}
+            <span className="font-bold text-sm text-yellow-400 tabular-nums">
+              {dailyInsights.activeDays} / {dailyInsights.totalDays} {t('stats.day')}
             </span>
           </div>
         </div>
 
-        {/* Interactive Scrollable Chart Container */}
-        <div className="space-y-1">
-          <div
-            ref={scrollContainerRef}
-            className="w-full overflow-x-auto overflow-y-hidden pb-2 scrollbar-thin bg-gray-800/80 p-2 rounded pixel-border-sm"
-          >
-            <div style={{ minWidth: chartCanvasMinWidth, height: '190px' }} className="relative">
-              <canvas ref={chartCanvasRef} />
-            </div>
-          </div>
-
-          {/* Monthly view hint for scrolling */}
-          {timeRange === 'monthly' && (
-            <p className="text-[11px] text-gray-400 text-center flex items-center justify-center gap-1">
-              <span>↔️ {t('stats.scrollHint')}</span>
-            </p>
-          )}
-        </div>
-
-        {/* Selected Day Quick Card */}
-        {selectedDayInfo && (
-          <div className="bg-gray-800 border-2 border-yellow-400 p-3 pixel-border-sm flex justify-between items-center">
-            <div>
-              <div className="flex items-center space-x-2">
-                <span className="font-bold text-yellow-400 text-sm">
-                  {selectedDayInfo.fullDateLabel}
-                </span>
-                {selectedDayInfo.isToday && (
-                  <span className="bg-yellow-400 text-black px-1.5 py-0.2 text-[10px] font-bold rounded">
-                    {language === 'zh-TW' ? '今日' : 'Today'}
-                  </span>
-                )}
+        {/* Monthly Heatmap Calendar OR Weekly Bar Chart */}
+        {timeRange === 'monthly' ? (
+          <div className="space-y-2">
+            <div className="flex justify-between items-center text-xs">
+              <span className="font-bold text-gray-200">
+                {displayType === 'expense'
+                  ? t('stats.heatmapTitle')
+                  : t('stats.heatmapIncomeTitle')}
+              </span>
+              <div className="flex items-center gap-1 text-[10px] text-gray-400">
+                <span>{t('stats.heatmapLegendLow')}</span>
+                {([0, 1, 2, 3, 4] as const).map((lvl) => (
+                  <span
+                    key={lvl}
+                    className={`w-3 h-3 inline-block border border-[#1e1e1e] ${getHeatmapCellClasses(
+                      lvl,
+                      false
+                    )}`}
+                  />
+                ))}
+                <span>{t('stats.heatmapLegendHigh')}</span>
               </div>
-              <p className="text-xs text-gray-300 mt-0.5">
+            </div>
+
+            {/* 7-Column Calendar Grid */}
+            <div className="bg-gray-900/70 p-2 pixel-border-sm space-y-1">
+              <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-bold">
+                {weekdayHeaders.map((wd, idx) => (
+                  <div
+                    key={idx}
+                    className={idx >= 5 ? 'text-blue-300' : 'text-gray-400'}
+                  >
+                    {wd}
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-7 gap-1">
+                {heatmapCells.map((cell) => {
+                  if (cell.isPadding || !cell.day) {
+                    return <div key={cell.key} className="min-h-[46px]" />;
+                  }
+
+                  const day = cell.day;
+                  const isSelected = selectedDateStr === day.dateStr;
+                  const compactAmt = formatCompactAmount(day.amount);
+
+                  return (
+                    <button
+                      key={cell.key}
+                      type="button"
+                      onClick={() =>
+                        setSelectedDateStr((prev) =>
+                          prev === day.dateStr ? null : day.dateStr
+                        )
+                      }
+                      aria-pressed={isSelected}
+                      aria-label={`${day.fullDateLabel} $${day.amount.toLocaleString()}`}
+                      className={`min-h-[46px] px-0.5 py-1 flex flex-col items-center justify-between transition-transform active:scale-95 ${getHeatmapCellClasses(
+                        cell.intensity,
+                        isSelected
+                      )} ${
+                        isSelected
+                          ? 'border-2 border-white shadow-[0_0_0_1px_#1e1e1e]'
+                          : day.isToday
+                            ? 'border-2 border-yellow-400'
+                            : 'border border-[#1e1e1e]'
+                      } ${day.isFuture && !isSelected ? 'opacity-45' : ''}`}
+                    >
+                      <span className="text-[11px] font-bold leading-none tabular-nums">
+                        {day.dayNum}
+                      </span>
+                      <span className="text-[10px] font-bold leading-none tabular-nums truncate max-w-full">
+                        {compactAmt || '·'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <p className="text-xs text-gray-400 text-center">{t('stats.heatmapHint')}</p>
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <div className="w-full bg-gray-800/90 p-2.5 pixel-border-sm">
+              <div className="relative w-full h-[185px]">
+                <canvas ref={barCanvasRef} />
+              </div>
+            </div>
+            <p className="text-xs text-gray-400 text-center">{t('stats.daySelectHint')}</p>
+          </div>
+        )}
+
+        {/* Selected Date Quick Strip */}
+        {selectedDayInfo && (
+          <div className="bg-gray-800 p-3 pixel-border-sm flex justify-between items-center gap-2">
+            <div className="min-w-0">
+              <p className="font-bold text-yellow-400 text-sm truncate">
+                {selectedDayInfo.fullDateLabel}
+                {selectedDayInfo.isToday
+                  ? ` · ${language === 'zh-TW' ? '今日' : 'Today'}`
+                  : ''}
+              </p>
+              <p className="text-xs text-gray-300 mt-0.5 tabular-nums">
                 {selectedDayInfo.amount > 0
-                  ? `${displayType === 'expense' ? t('stats.expense') : t('stats.income')}: $${selectedDayInfo.amount.toLocaleString()} (${selectedDayInfo.txCount} ${t('stats.txUnit')})`
+                  ? `${displayType === 'expense' ? t('stats.expense') : t('stats.income')}: $${selectedDayInfo.amount.toLocaleString()} · ${selectedDayInfo.txCount} ${t('stats.txUnit')}`
                   : t('stats.noTxOnDay')}
               </p>
             </div>
             <button
               onClick={() => setSelectedDateStr(null)}
-              className="text-xs text-gray-400 hover:text-white px-2 py-1 bg-gray-700 pixel-border-sm active:translate-y-px"
+              aria-label={t('stats.clearFilter')}
+              className="min-h-[36px] min-w-[36px] text-xs font-bold text-gray-200 bg-gray-700 pixel-border-sm active:translate-y-px shrink-0"
             >
               ✕
             </button>
           </div>
         )}
+      </div>
 
-        {/* Category Ranking Title & Filter Header */}
-        <div className="pt-2 border-t border-gray-600 space-y-2">
-          <div className="flex justify-between items-center flex-wrap gap-2">
-            <div className="flex items-center space-x-2">
-              <h3 className="text-base font-bold text-yellow-400">
-                {selectedDateStr
-                  ? `${selectedDayInfo?.dayLabel || selectedDateStr} ${
-                      displayType === 'expense'
-                        ? t('stats.expenseDetails')
-                        : t('stats.incomeDetails')
-                    }`
-                  : `${
-                      displayType === 'expense'
-                        ? t('stats.expenseDetails')
-                        : t('stats.incomeDetails')
-                    } (${t('stats.allPeriod')})`}
-              </h3>
-              {selectedDateStr && (
-                <span className="text-[11px] bg-yellow-400/20 text-yellow-300 border border-yellow-400/50 px-1.5 py-0.5 rounded font-bold">
-                  {t('stats.dayDetails')}
-                </span>
-              )}
-            </div>
+      {/* Category Share Doughnut Chart + Progress-Bar Ranking */}
+      <div className="p-4 bg-gray-700 pixel-border space-y-3">
+        <div className="flex justify-between items-center gap-2">
+          <h3 className="text-base font-bold text-yellow-400 truncate">{breakdownHeading}</h3>
+          {selectedDateStr && (
+            <button
+              onClick={() => setSelectedDateStr(null)}
+              className="text-xs font-bold text-yellow-300 bg-gray-800 px-2.5 py-1.5 pixel-border-sm active:translate-y-px whitespace-nowrap shrink-0"
+            >
+              ✕ {t('stats.clearFilter')}
+            </button>
+          )}
+        </div>
 
+        {categoryBreakdown.length === 0 ? (
+          <div className="text-center text-gray-400 py-8 space-y-2">
+            <p>
+              {selectedDayInfo
+                ? `${selectedDayInfo.fullDateLabel} ${t('stats.noDataOnSelectedDay')}`
+                : t('stats.noData')}
+            </p>
             {selectedDateStr && (
               <button
                 onClick={() => setSelectedDateStr(null)}
-                className="text-xs text-yellow-300 bg-gray-800 border border-yellow-400 px-2.5 py-1 pixel-border-sm hover:bg-gray-700 active:translate-y-px transition-all font-bold"
+                className="text-xs font-bold text-yellow-400 underline hover:text-yellow-300"
               >
-                ✕ {t('stats.clearFilter')}
+                {t('stats.clearFilter')}
               </button>
             )}
           </div>
-
-          {/* Category List */}
-          <div className="space-y-2">
-            {categoryBreakdown.length === 0 ? (
-              <div className="text-center text-gray-400 py-6 space-y-2">
-                <p>
-                  {selectedDateStr
-                    ? `${selectedDayInfo?.fullDateLabel || selectedDateStr} ${t(
-                        'stats.noDataOnSelectedDay'
-                      )}`
-                    : t('stats.noData')}
-                </p>
-                {selectedDateStr && (
-                  <button
-                    onClick={() => setSelectedDateStr(null)}
-                    className="text-xs text-yellow-400 underline hover:text-yellow-300"
-                  >
-                    {t('stats.clearFilter')}
-                  </button>
-                )}
-              </div>
-            ) : (
-              categoryBreakdown.map((item, index) => (
-                <div
-                  key={item.name}
-                  className="flex items-center justify-between p-2 bg-gray-800/60 pixel-border-sm border-gray-600"
-                >
-                  <div className="flex items-center space-x-2 flex-1 min-w-0">
-                    <span className="text-gray-400 font-bold w-5 text-center shrink-0 text-xs">
-                      {index + 1}.
-                    </span>
-                    <span className="text-2xl shrink-0">{item.icon}</span>
-                    <div className="flex flex-col min-w-0">
-                      <span className="font-bold truncate text-sm leading-tight">{item.name}</span>
-                      <span className="text-gray-400 font-bold text-xs">{item.percentage}%</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center space-x-2 shrink-0">
-                    <div
-                      className={`text-right font-bold text-sm ${
-                        displayType === 'expense' ? 'text-red-400' : 'text-green-400'
-                      }`}
-                    >
-                      ${item.amount.toLocaleString()}
-                    </div>
-                    <button
-                      onClick={() => viewDetails(item)}
-                      className="px-2 py-1 text-xs font-bold transition-transform pixel-border-sm bg-blue-500 active:translate-y-px active:translate-x-px"
-                    >
-                      {t('common.details') || 'Details'}
-                    </button>
-                  </div>
+        ) : (
+          <>
+            {/* Doughnut Chart with Centered Metric */}
+            <div className="bg-gray-800/90 p-3 pixel-border-sm space-y-1">
+              <div className="relative w-full h-[200px]">
+                <canvas ref={doughnutCanvasRef} />
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-10">
+                  {activeCategoryItem ? (
+                    <>
+                      <span className="text-xs font-bold text-yellow-300 truncate max-w-full">
+                        {activeCategoryItem.icon} {activeCategoryItem.name}
+                      </span>
+                      <span className="text-lg font-bold text-white tabular-nums">
+                        ${activeCategoryItem.amount.toLocaleString()}
+                      </span>
+                      <span className="text-xs text-gray-300 tabular-nums">
+                        {activeCategoryItem.percentageText}% · {activeCategoryItem.txCount}{' '}
+                        {t('stats.txUnit')}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-xs text-gray-400 font-bold">
+                        {displayType === 'expense'
+                          ? t('stats.totalExpense')
+                          : t('stats.totalIncome')}
+                      </span>
+                      <span
+                        className={`text-lg font-bold tabular-nums ${
+                          displayType === 'expense' ? 'text-red-400' : 'text-green-400'
+                        }`}
+                      >
+                        ${scopedTotalAmount.toLocaleString()}
+                      </span>
+                      <span className="text-xs text-gray-400 tabular-nums">
+                        {t('stats.totalTxCount').replace('{count}', String(scopedTxCount))}
+                      </span>
+                    </>
+                  )}
                 </div>
-              ))
-            )}
-          </div>
-        </div>
+              </div>
+              <p className="text-xs text-gray-400 text-center">{t('stats.tapSliceHint')}</p>
+            </div>
+
+            {/* Category Ranking List with Color-Synced Pixel Progress Bars */}
+            <div className="space-y-2">
+              {categoryBreakdown.map((item, index) => {
+                const sliceColor = CATEGORY_PALETTE[index % CATEGORY_PALETTE.length];
+                const isSelected = activeCategoryKey === item.key;
+                const fillWidth = Math.max(4, Math.min(100, item.percentage));
+
+                return (
+                  <div
+                    key={item.key}
+                    className={`bg-gray-800/80 pixel-border-sm overflow-hidden ${
+                      isSelected ? 'ring-2 ring-yellow-400' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveCategoryKey((prev) => (prev === item.key ? null : item.key))
+                      }
+                      aria-expanded={isSelected}
+                      className="w-full text-left p-2.5 min-h-[56px] space-y-1.5 hover:bg-gray-800 transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <span
+                            className="w-3 h-3 shrink-0 border border-[#1e1e1e]"
+                            style={{ backgroundColor: sliceColor }}
+                            aria-hidden="true"
+                          />
+                          <span className="text-xl shrink-0">{item.icon}</span>
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-sm text-white truncate">
+                              {item.name}
+                            </p>
+                            <p className="text-xs text-gray-400 tabular-nums">
+                              {item.percentageText}% · {item.txCount} {t('stats.txUnit')}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`font-bold text-sm tabular-nums ${
+                              displayType === 'expense' ? 'text-red-400' : 'text-green-400'
+                            }`}
+                          >
+                            ${item.amount.toLocaleString()}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className="text-gray-400 text-xs w-4 text-center"
+                          >
+                            {isSelected ? '▾' : '▸'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Color-Synced Horizontal Pixel Share Bar */}
+                      <div className="w-full h-2 bg-gray-900 border border-[#1e1e1e]">
+                        <div
+                          className="h-full"
+                          style={{ width: `${fillWidth}%`, backgroundColor: sliceColor }}
+                        />
+                      </div>
+                    </button>
+
+                    {/* Expanded Inline Transactions + Full Page Drilldown */}
+                    {isSelected && (
+                      <div className="border-t border-gray-700 bg-gray-900/70 p-2.5 space-y-2">
+                        <div className="flex justify-between items-center text-xs text-gray-400">
+                          <span>{t('stats.tapToEdit')}</span>
+                          <button
+                            type="button"
+                            onClick={() => openCategoryDetailsPage(item)}
+                            className="text-yellow-300 font-bold underline hover:text-yellow-200 whitespace-nowrap"
+                          >
+                            {t('stats.fullPageDetails')} →
+                          </button>
+                        </div>
+
+                        <div className="divide-y divide-gray-800">
+                          {item.transactions.map((tx) => (
+                            <button
+                              key={tx.id}
+                              type="button"
+                              onClick={() => openEditTransactionModal(tx as Transaction)}
+                              className="w-full text-left py-2 px-1.5 min-h-[44px] flex justify-between items-center gap-2 hover:bg-gray-800/80 transition-colors"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-bold text-gray-100 truncate">
+                                  {tx.notes || t('stats.noNote')}
+                                </p>
+                                <p className="text-[11px] text-gray-400 tabular-nums truncate">
+                                  {normalizeDateStr(tx.date)}
+                                  {tx.accountName ? ` · ${tx.accountName}` : ''}
+                                  {tx.invoiceNumber ? ` · ${tx.invoiceNumber}` : ''}
+                                </p>
+                              </div>
+                              <span
+                                className={`text-sm font-bold tabular-nums shrink-0 ${
+                                  displayType === 'expense'
+                                    ? 'text-red-400'
+                                    : 'text-green-400'
+                                }`}
+                              >
+                                ${tx.amount.toLocaleString()}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

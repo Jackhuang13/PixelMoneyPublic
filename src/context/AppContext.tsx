@@ -6,6 +6,7 @@ import React, {
   useMemo,
   type ReactNode,
 } from 'react';
+import dayjs from 'dayjs';
 import { db } from '@/db';
 import type {
   Account,
@@ -70,20 +71,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [statsFilterState, setStatsFilterState] = useState<StatsFilterState>({
     timeRange: 'monthly',
     displayType: 'expense',
-    currentDateIso: new Date().toISOString(),
+    currentDateIso: dayjs().format('YYYY-MM-DD'),
     selectedDateStr: null,
+    selectedWeekIndex: null,
   });
   const [settings, setSettings] = useState<AppSettings>(() => {
     const saved = localStorage.getItem('pixel-money-settings');
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        return { showCalculator: true, fontFamily: 'iansui', ...parsed };
+        return { showCalculator: true, fontFamily: 'iansui', monthlyBudget: null, ...parsed };
       } catch {
         // Fallback default
       }
     }
-    return { showCalculator: true, fontFamily: 'iansui' };
+    return { showCalculator: true, fontFamily: 'iansui', monthlyBudget: null };
   });
 
   useEffect(() => {
