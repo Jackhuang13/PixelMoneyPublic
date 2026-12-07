@@ -1,7 +1,8 @@
 {
   "name": "pixel-money",
   "private": true,
-  "version": "1.6.4",
+  "version": "1.6.5",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000",
